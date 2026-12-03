@@ -133,6 +133,8 @@ func load_ad(uid: int, _ad_request_dictionary: Dictionary, _keywords: Array) -> 
 
 	var timer := (Engine.get_main_loop() as SceneTree).create_timer(0.5)
 	timer.timeout.connect(func():
+		if not _ads.has(uid):
+			return
 		on_ad_loaded.emit(uid)
 		var ad: Dictionary = _ads[uid]
 		if not ad.get("is_hidden", false) and is_instance_valid(ad["ui"]):
@@ -193,7 +195,7 @@ func get_width_in_pixels(uid: int) -> int:
 	if is_hidden:
 		return 0
 	var viewport_size := get_viewport().get_visible_rect().size
-	var window_size := DisplayServer.window_get_size()
+	var window_size := get_window().size
 	var gui_scale_factor := 1.0
 	if window_size.y > 0:
 		gui_scale_factor = viewport_size.y / float(window_size.y)
@@ -210,7 +212,7 @@ func get_height_in_pixels(uid: int) -> int:
 	if is_hidden:
 		return 0
 	var viewport_size := get_viewport().get_visible_rect().size
-	var window_size := DisplayServer.window_get_size()
+	var window_size := get_window().size
 	var gui_scale_factor := 1.0
 	if window_size.y > 0:
 		gui_scale_factor = viewport_size.y / float(window_size.y)

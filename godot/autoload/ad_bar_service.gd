@@ -18,7 +18,8 @@ var _sdk_initializing := false
 var _sdk_init_started_ms := -1
 var _sdk_last_attempt_ms := -1
 var _sdk_init_generation := 0
-var _banner_logical_height := 60.0
+var _loaded_banner_height_px := 0
+var _banner_resize_timer := Timer.new()
 var _banner_requested := false
 var _banner_loaded := false
 var _banner_request_started_ms := 0
@@ -34,6 +35,9 @@ var _shutting_down := false
 
 
 func _ready() -> void:
+	_banner_resize_timer.one_shot = true
+	_banner_resize_timer.timeout.connect(_resize_banner_if_needed)
+	add_child(_banner_resize_timer)
 	_reload_config()
 	_connect_scene_tracking()
 	call_deferred("_ensure_app_layout")
@@ -76,7 +80,6 @@ func _reload_config() -> void:
 		_config["show_on_login"] = false
 	else:
 		_config = {}
-	_banner_logical_height = float(_config.get("banner_height_dp", 60.0))
 
 
 func _parse_json_file(path: String) -> Dictionary:
@@ -101,7 +104,7 @@ func banner_height() -> float:
 		return 0.0
 	# The native anchored banner owns Android's navigation/safe-area placement.
 	# Reserving that inset here as well leaves an extra blank strip above it.
-	return _banner_logical_height
+	return _logical_banner_height()
 
 
 func should_show_for_player_logged_in(player_name: String) -> bool:
@@ -248,14 +251,16 @@ func _show_banner() -> void:
 	_banner_requested = true
 	_banner_loaded = false
 	_banner_request_started_ms = Time.get_ticks_msec()
-	_set_reservation_active(true)
-
 	var ad_size := AdSize.get_current_orientation_anchored_adaptive_banner_ad_size(AdSize.FULL_WIDTH)
 	_ad_view = AdView.new(unit_id, ad_size, AdPosition.BOTTOM)
+	_set_reservation_active(true)
 
 	var ad_listener := AdListener.new()
-	ad_listener.on_ad_loaded = _on_banner_loaded
+	var view_id := _ad_view.get_instance_id()
+	ad_listener.on_ad_loaded = _on_banner_loaded.bind(view_id)
 	ad_listener.on_ad_failed_to_load = func(error: LoadAdError) -> void:
+		if _ad_view == null or _ad_view.get_instance_id() != view_id:
+			return
 		push_warning("AdBarService: banner failed: %s" % error.message)
 		detach()
 
@@ -264,8 +269,8 @@ func _show_banner() -> void:
 	_ad_view.load_ad(AdRequest.new())
 
 
-func _on_banner_loaded() -> void:
-	if _shutting_down or _ad_view == null:
+func _on_banner_loaded(view_id: int) -> void:
+	if _shutting_down or _ad_view == null or _ad_view.get_instance_id() != view_id:
 		return
 	# Loading creates the native view, but visibility is plugin/platform state.
 	# Explicitly show it so a prior hidden or background-created banner cannot
@@ -273,11 +278,11 @@ func _on_banner_loaded() -> void:
 	_ad_view.show()
 	_banner_loaded = true
 	_banner_request_started_ms = 0
-	var px := float(_ad_view.get_height_in_pixels())
-	if px > 0.0:
-		_banner_logical_height = _pixels_to_viewport_y(px)
+	var height_px := _ad_view.get_height_in_pixels()
+	if height_px > 0:
+		_loaded_banner_height_px = height_px
 	_update_app_layout()
-	print("AdBarService: banner loaded (height_px=%.0f)" % px)
+	print("AdBarService: banner loaded (height_px=%d)" % height_px)
 
 
 func _show_banner_if_attached() -> void:
@@ -338,6 +343,7 @@ func _destroy_banner() -> void:
 		_ad_view.destroy()
 	_ad_view = null
 	_banner_loaded = false
+	_loaded_banner_height_px = 0
 	_banner_request_started_ms = 0
 
 
@@ -368,6 +374,22 @@ func _on_viewport_size_changed() -> void:
 	if _shutting_down:
 		return
 	_update_app_layout()
+	if _ad_view != null:
+		# Android can deliver several inset and size changes during one resize.
+		_banner_resize_timer.start(0.4)
+
+
+func _resize_banner_if_needed() -> void:
+	if _shutting_down or _ad_view == null:
+		return
+	var size_now := AdSize.get_current_orientation_anchored_adaptive_banner_ad_size(AdSize.FULL_WIDTH)
+	var height_px := _ad_view.get_height_in_pixels()
+	var density_changed := _loaded_banner_height_px > 0 and height_px > 0 and height_px != _loaded_banner_height_px
+	if size_now.width == _ad_view.ad_size.width and size_now.height == _ad_view.ad_size.height and not density_changed:
+		return
+	# The native WebView retains its original layout until a newly sized ad loads.
+	_destroy_banner()
+	_show_banner()
 
 
 func _set_reservation_active(value: bool) -> void:
@@ -378,7 +400,18 @@ func _set_reservation_active(value: bool) -> void:
 func _reservation_height() -> float:
 	# The sibling slot reserves only the measured adaptive-banner height.  Native
 	# AdMob handles any device bottom inset inside its own placement.
-	return _banner_logical_height if _reservation_active else 0.0
+	return _logical_banner_height() if _reservation_active else 0.0
+
+
+func _logical_banner_height() -> float:
+	if _ad_view != null:
+		# A density change updates AdSize before Android replaces the visible creative.
+		# Reserve room for both until the next load callback supplies its new height.
+		var height_px := maxi(_loaded_banner_height_px, _ad_view.get_height_in_pixels())
+		var scale_y := get_viewport().get_stretch_transform().y.y
+		if height_px > 0 and scale_y > 0.0:
+			return ceilf(height_px / scale_y)
+	return float(_config.get("banner_height_dp", 60.0))
 
 
 func _content_to_banner_gutter_height() -> int:
@@ -534,11 +567,3 @@ func _host_current_scene() -> void:
 
 func content_scene() -> Node:
 	return _hosted_scene if is_instance_valid(_hosted_scene) else null
-
-
-func _pixels_to_viewport_y(pixels: float) -> float:
-	var window_h := float(DisplayServer.window_get_size().y)
-	if window_h <= 0.0:
-		return pixels
-	var viewport_h := float(get_viewport().get_visible_rect().size.y)
-	return pixels * (viewport_h / window_h)

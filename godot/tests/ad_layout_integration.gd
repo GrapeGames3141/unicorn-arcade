@@ -137,7 +137,8 @@ func _run() -> void:
 	_check(slot_height > 0.0 and is_equal_approx(app_layout.size.y, window_size.y) and is_equal_approx(render_area.size.y, window_size.y - slot_height - 24.0) and content_viewport.get_visible_rect().size.is_equal_approx(render_area.size), "active banner keeps the app layout root-sized while the render viewport is exactly the window minus its separate slot and 24-pixel gutter")
 	_check(is_equal_approx(gutter_height, 24.0) and is_equal_approx(float(app_layout.get_theme_constant("separation")), gutter_height) and is_equal_approx(content_viewport.get_visible_rect().size.y, render_area.size.y), "the active 24-pixel gutter is a VBox gap outside AppContentViewport, between game content and the native banner slot")
 	_check(ad_bar_area.get_parent() == app_layout and is_equal_approx(ad_bar_area.size.x, app_layout.size.x) and is_equal_approx(render_area.size.x, app_layout.size.x), "the native ad slot remains a full-width sibling of the game render area")
-	_check(is_equal_approx(slot_height, float(AdBarService.call("_reservation_height"))) and is_equal_approx(float(AdBarService.call("_reservation_height")), float(AdBarService.get("_banner_logical_height"))), "the ad slot reserves the actual native banner height without double-counting Android's bottom safe inset")
+	_check(ad_bar_area.get_global_rect().end.is_equal_approx(window_size), "dashboard ad slot ends at the bottom-right corner of the window")
+	_check(is_equal_approx(slot_height, float(AdBarService.config().get("banner_height_dp", 60.0))), "the pending ad slot uses the configured fallback height until the native view can be measured")
 	_check(tree.current_scene == null and content_scene == home and content_scene.get_parent() == content_viewport and content_scene.get_viewport() == content_viewport, "the ad service owns the actual Main route while the hosted SceneTree current scene is intentionally clear")
 	_check(home.find_children("CategoryIcon", "ArcadePictogram", true, false).size() == 4 and home.is_visible_in_tree() and get_tree().root.find_child("AdDisclosure", true, false) == null, "dashboard remains visibly built inside the reduced content viewport without a duplicate Godot disclosure")
 	AdBarService.call("_set_reservation_active", false)
@@ -189,6 +190,8 @@ func _run() -> void:
 	var transitioned_content: Node = AdBarService.content_scene()
 	_check(is_instance_valid(app_layout) and is_instance_valid(render_area) and is_instance_valid(content_viewport) and is_instance_valid(ad_bar_area) and app_layout.get_instance_id() == layout_id and render_area.get_instance_id() == render_area_id and content_viewport.get_instance_id() == content_viewport_id and ad_bar_area.get_instance_id() == ad_bar_area_id, "a SceneTree transition preserves the same persistent app layout, render area, content viewport, and ad slot")
 	_check(is_instance_valid(transitioned_content) and not is_instance_valid(home) and old_content_id != transitioned_content.get_instance_id() and tree.current_scene == null and transitioned_content.get_parent() == content_viewport and AdBarService.content_scene() == transitioned_content and AdBarService.call("_app_layout_is_live"), "a SceneTree transition retires only the old route then leaves the ad service owning the new hosted route in the still-live content viewport")
+	if OS.has_feature("editor") and not AdBarService._platform_supports_ads():
+		await _test_banner_placement(ad_bar_area, render_area)
 	AppState.data = original_data
 	if failures.is_empty():
 		print("AD_LAYOUT_INTEGRATION_OK: %d checks" % checks)
@@ -197,3 +200,68 @@ func _run() -> void:
 		for failure in failures:
 			push_error(failure)
 		get_tree().quit(1)
+
+
+func _test_banner_placement(slot: Control, game: Control) -> void:
+	var window := get_tree().root
+	var original_size := window.size
+	var original_config := AdBarService.config()
+	var plugin_name := &"PoingGodotAdMobAdView"
+	var mock := AdView._plugin
+	Engine.register_singleton(plugin_name, mock)
+	AdBarService._config = {"android_banner_unit_id": AdBarService.GOOGLE_TEST_BANNER_UNIT_ID}
+	AdBarService._show_banner()
+	var view := AdBarService._ad_view
+	_check(view != null, "the service creates a test banner through the AdMob wrapper")
+	if view != null:
+		var banner: Control = mock._ads[view._uid]["ui"]
+		window.size = Vector2i(360, 800)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		_check(slot.size.y > 0 and slot.get_global_rect().end.is_equal_approx(window.get_visible_rect().end), "space is reserved at the bottom while the banner loads")
+		await get_tree().create_timer(0.7).timeout
+		_check(AdBarService._banner_loaded and banner.is_visible_in_tree(), "the delayed mock banner becomes visible")
+		for size_px: Vector2i in [Vector2i(360, 800), Vector2i(720, 1600), Vector2i(800, 1280), Vector2i(1280, 720), Vector2i(393, 873)]:
+			window.size = size_px
+			await get_tree().process_frame
+			await get_tree().process_frame
+			var to_pixels := window.get_stretch_transform()
+			var banner_px := to_pixels * banner.get_global_rect()
+			var slot_px := to_pixels * slot.get_global_rect()
+			var game_px := to_pixels * game.get_global_rect()
+			_check(banner.is_visible_in_tree() and absf(banner_px.end.y - size_px.y) <= 1.0, "visible banner bottom matches the screen at %s" % size_px)
+			_check(absf(slot_px.end.y - size_px.y) <= 1.0 and absf(slot_px.position.y - banner_px.position.y) <= 1.0, "reserved slot matches the banner on screen at %s" % size_px)
+			_check(game_px.end.y < banner_px.position.y, "the game stays above the banner at %s" % size_px)
+		# Android can report the new density while the previous creative is still visible.
+		mock.on_ad_loaded.emit(view._uid)
+		await get_tree().process_frame
+		var visible_height := banner.size.y
+		mock._ads[view._uid]["height"] = 25
+		AdBarService._on_viewport_size_changed()
+		await get_tree().process_frame
+		await get_tree().process_frame
+		_check(slot.size.y >= visible_height - 1.0, "a smaller SDK measurement preserves space for the displayed creative")
+		mock.on_ad_loaded.emit(view._uid)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		_check(banner.size.y < visible_height and absf(slot.size.y - banner.size.y) <= 1.0, "the slot shrinks when the smaller creative actually loads")
+		AdBarService._resize_banner_if_needed()
+		_check(AdBarService._ad_view == view, "matching adaptive dimensions keep the existing banner")
+		# Model a previously requested size that no longer fits the current window.
+		view.ad_size.height = 25
+		AdBarService._on_viewport_size_changed()
+		await AdBarService._banner_resize_timer.timeout
+		var replacement := AdBarService._ad_view
+		_check(replacement != null and replacement != view, "resizing requests a fresh adaptive creative")
+		view.ad_listener.on_ad_loaded.call()
+		view.ad_listener.on_ad_failed_to_load.call(LoadAdError.new(null, 3, "test", "No fill", null))
+		_check(AdBarService._ad_view == replacement and not AdBarService._banner_loaded, "late callbacks from the old view leave the new request intact")
+		await get_tree().create_timer(0.7).timeout
+		_check(AdBarService._banner_loaded, "the replacement test banner loads")
+	AdBarService.sync_for_player("")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_check(AdBarService._ad_view == null and is_zero_approx(slot.size.y) and game.get_global_rect().end.is_equal_approx(window.get_visible_rect().end), "logout removes the banner and restores the full game area")
+	Engine.unregister_singleton(plugin_name)
+	AdBarService._config = original_config
+	window.size = original_size
